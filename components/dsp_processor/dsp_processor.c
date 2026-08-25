@@ -1,5 +1,6 @@
 
 
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/time.h>
@@ -23,6 +24,24 @@
 static const char *TAG = "dspProc";
 
 #define DSP_PROCESSOR_LEN 16
+
+// Atenuacao aplicada na entrada para compensar o reforco do shelf.
+// Sem ela o pico passa de 1.0 e a conversao para int16 da a volta.
+static float eq_headroom = 1.0f;
+
+// Satura em vez de dar a volta. O cast direto de um float acima de
+// INT16_MAX inverte o sinal da amostra e rasga o audio.
+static inline int16_t dsp_clamp16(float sample) {
+  float scaled = sample * INT16_MAX;
+
+  if (scaled > (float)INT16_MAX) {
+    scaled = (float)INT16_MAX;
+  } else if (scaled < (float)INT16_MIN) {
+    scaled = (float)INT16_MIN;
+  }
+
+  return (int16_t)scaled;
+}
 
 static QueueHandle_t filterUpdateQHdl = NULL;
 
@@ -76,8 +95,11 @@ void dsp_processor_init(void) {
 
   switch (filterParams.dspFlow) {
     case dspfEQBassTreble: {
-      filterParams.fc_1 = 300.0;
-      filterParams.gain_1 = 0.0;
+      // Frahm CS 5" Outdoor: shelf em 110 Hz, +6 dB.
+      // Valor achado no ouvido em 2026-08-25. A EQ nao persiste em NVS,
+      // portanto o padrao de compilacao e o unico que sobrevive ao reboot.
+      filterParams.fc_1 = 110.0;
+      filterParams.gain_1 = 6.0;
       filterParams.fc_3 = 4000.0;
       filterParams.gain_3 = 0.0;
 
@@ -242,6 +264,19 @@ int dsp_processor_worker(char *audio, size_t chunk_size, uint32_t samplerate) {
           float treble_fc = filterParams.fc_3 / samplerate;
           float treble_gain = filterParams.gain_3;
 
+          // O maior reforco define a atenuacao de entrada.
+          float boost = (bass_gain > treble_gain) ? bass_gain : treble_gain;
+
+          if (boost < 0.0f) {
+            boost = 0.0f;
+          }
+
+          eq_headroom = powf(10.0f, -boost / 20.0f);
+
+          ESP_LOGI(TAG, "EQ bass %.2f dB @ %.0f Hz, treble %.2f dB @ %.0f Hz, headroom %.3f",
+                   bass_gain, filterParams.fc_1, treble_gain, filterParams.fc_3,
+                   eq_headroom);
+
           // filters for CH 0
           filter[0] = (ptype_t){LOWSHELF, bass_fc, bass_gain,       0.707,
                                 NULL,     NULL,    {0, 0, 0, 0, 0}, {0, 0}};
@@ -373,7 +408,7 @@ int dsp_processor_worker(char *audio, size_t chunk_size, uint32_t samplerate) {
 
           // channel 0
           for (i = 0; i < max; i++) {
-            sbuffer0[i] = dynamic_vol * /*0.5 **/
+            sbuffer0[i] = dynamic_vol * eq_headroom *
                           ((float)((int16_t)(tmp[i] & 0xFFFF))) / INT16_MAX;
           }
 
@@ -383,14 +418,14 @@ int dsp_processor_worker(char *audio, size_t chunk_size, uint32_t samplerate) {
           BIQUAD(sbufout0, sbuffer0, max, filter[1].coeffs, filter[1].w);
 
           for (i = 0; i < max; i++) {
-            valint = (int16_t)(sbuffer0[i] * INT16_MAX);
+            valint = dsp_clamp16(sbuffer0[i]);
             tmp[i] =
                 (volatile uint32_t)((tmp[i] & 0xFFFF0000) + (uint32_t)valint);
           }
 
           // channel 1
           for (i = 0; i < max; i++) {
-            sbuffer0[i] = dynamic_vol * /*0.5 **/
+            sbuffer0[i] = dynamic_vol * eq_headroom *
                           ((float)((int16_t)((tmp[i] & 0xFFFF0000) >> 16))) /
                           INT16_MAX;
           }
@@ -401,7 +436,7 @@ int dsp_processor_worker(char *audio, size_t chunk_size, uint32_t samplerate) {
           BIQUAD(sbufout0, sbuffer0, max, filter[3].coeffs, filter[3].w);
 
           for (i = 0; i < max; i++) {
-            valint = (int16_t)(sbuffer0[i] * INT16_MAX);
+            valint = dsp_clamp16(sbuffer0[i]);
             tmp[i] = (volatile uint32_t)((tmp[i] & 0xFFFF) +
                                          ((uint32_t)valint << 16));
           }

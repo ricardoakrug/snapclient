@@ -405,7 +405,9 @@ static void http_server_task(void *pvParameters) {
                urlBuf.str_value, urlBuf.gain_1, urlBuf.gain_2, urlBuf.gain_3);
 
       filterParams.dspFlow = dspfEQBassTreble;
-      filterParams.fc_1 = 300.0;
+      // 110 Hz e a faixa que um woofer de 5" ainda reproduz.
+      // 300 Hz engrossa a media-baixa e abafa a voz.
+      filterParams.fc_1 = 110.0;
       filterParams.gain_1 = urlBuf.gain_1;
       filterParams.fc_3 = 4000.0;
       filterParams.gain_3 = urlBuf.gain_3;
