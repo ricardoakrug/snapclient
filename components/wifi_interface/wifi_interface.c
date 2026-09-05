@@ -78,13 +78,10 @@ void wifi_init(void) {
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
-  // esp_wifi_set_bandwidth (WIFI_IF_STA, WIFI_BW_HT20);
-  esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
-  esp_wifi_set_protocol(
-      WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
-
-  // esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-  //   esp_wifi_set_ps(WIFI_PS_NONE);
+  // Audio continuo prioriza estabilidade e baixa latencia no Wi-Fi de 2,4 GHz.
+  ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20));
+  ESP_ERROR_CHECK(esp_wifi_set_protocol(
+      WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N));
 
 #if ENABLE_WIFI_PROVISIONING
   /* Start Wi-Fi station */
@@ -119,6 +116,9 @@ void wifi_init(void) {
 
   ESP_LOGI(TAG, "wifi_init_sta finished.");
 #endif
+
+  // O modo padrao MIN_MODEM causava pausas e ressincronizacoes no Snapcast.
+  ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
   /* Waiting until either the connection is established (WIFI_CONNECTED_BIT) or
    * connection failed for the maximum number of re-tries (WIFI_FAIL_BIT). The

@@ -95,13 +95,13 @@ void dsp_processor_init(void) {
 
   switch (filterParams.dspFlow) {
     case dspfEQBassTreble: {
-      // Frahm CS 5" Outdoor: shelf em 110 Hz, +6 dB.
+      // Frahm CS 5" Outdoor: +12 dB em 110 Hz e +2 dB em 1 kHz.
       // Valor achado no ouvido em 2026-08-25. A EQ nao persiste em NVS,
       // portanto o padrao de compilacao e o unico que sobrevive ao reboot.
       filterParams.fc_1 = 110.0;
-      filterParams.gain_1 = 6.0;
-      filterParams.fc_3 = 4000.0;
-      filterParams.gain_3 = 0.0;
+      filterParams.gain_1 = 12.0;
+      filterParams.fc_3 = 1000.0;
+      filterParams.gain_3 = 2.0;
 
       break;
     }
@@ -264,14 +264,16 @@ int dsp_processor_worker(char *audio, size_t chunk_size, uint32_t samplerate) {
           float treble_fc = filterParams.fc_3 / samplerate;
           float treble_gain = filterParams.gain_3;
 
-          // O maior reforco define a atenuacao de entrada.
+          // Compensa o reforco, mas preserva ate +3 dB de ganho real.
+          // A saturacao abaixo continua protegendo contra wraparound.
           float boost = (bass_gain > treble_gain) ? bass_gain : treble_gain;
+          float compensated_boost = boost - 3.0f;
 
-          if (boost < 0.0f) {
-            boost = 0.0f;
+          if (compensated_boost < 0.0f) {
+            compensated_boost = 0.0f;
           }
 
-          eq_headroom = powf(10.0f, -boost / 20.0f);
+          eq_headroom = powf(10.0f, -compensated_boost / 20.0f);
 
           ESP_LOGI(TAG, "EQ bass %.2f dB @ %.0f Hz, treble %.2f dB @ %.0f Hz, headroom %.3f",
                    bass_gain, filterParams.fc_1, treble_gain, filterParams.fc_3,

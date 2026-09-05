@@ -409,7 +409,7 @@ static void http_server_task(void *pvParameters) {
       // 300 Hz engrossa a media-baixa e abafa a voz.
       filterParams.fc_1 = 110.0;
       filterParams.gain_1 = urlBuf.gain_1;
-      filterParams.fc_3 = 4000.0;
+      filterParams.fc_3 = 1000.0;
       filterParams.gain_3 = urlBuf.gain_3;
 
 #if CONFIG_USE_DSP_PROCESSOR
