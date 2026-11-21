@@ -547,7 +547,7 @@ int32_t player_send_snapcast_setting(snapcastSetting_t *setting) {
                  "player_send_snapcast_setting: couldn't notify "
                  "snapcast setting");
       } else {
-                  ESP_LOGI(TAG,
+                  ESP_LOGD(TAG,
                  "got settings and notified player_task");
     }
   }
@@ -1196,6 +1196,7 @@ static void player_task(void *pvParameters) {
   uint8_t scSetChgd = 0;
   uint64_t timer_val;
   int initialSync = 0;
+  uint32_t hard1Drops = 0;
   int dir = 0;
   int32_t dir_insert_sample = 0;
   int64_t insertedSamplesCounter = 0;
@@ -1297,7 +1298,7 @@ static void player_task(void *pvParameters) {
                    __scSet.bits, __scSet.muted, __scSet.cDacLat_ms);
         } else {
           audio_set_mute(__scSet.muted);
-          ESP_LOGI(TAG, "snapserver config changed, mute: %d", __scSet.muted);
+          ESP_LOGD(TAG, "snapserver config changed, mute: %d", __scSet.muted);
         }
 
         scSet = __scSet;  // store for next round
@@ -1464,6 +1465,12 @@ static void player_task(void *pvParameters) {
           ESP_LOGI(TAG, "initial sync age: %lldus, chunk duration: %lldus", age,
                    chunkDuration_us);
 
+          if (hard1Drops > 0) {
+            ESP_LOGW(TAG, "RESYNCING HARD 1: dropped %lu late chunks",
+                     (unsigned long)hard1Drops);
+            hard1Drops = 0;
+          }
+
           if (size == 0) {
             continue;
           }
@@ -1492,11 +1499,18 @@ static void player_task(void *pvParameters) {
 
           my_gptimer_stop(gptimer);
 
-          ESP_LOGW(TAG,
-                   "RESYNCING HARD 1: age %lldus, latency %lldus, free %d, "
-                   "largest block %d, rssi: %d",
-                   age, diff2Server, heap_caps_get_free_size(MALLOC_CAP_32BIT),
-                   heap_caps_get_largest_free_block(MALLOC_CAP_32BIT), ap.rssi);
+          // Log only the first late chunk of an episode. A log line per
+          // chunk at 115200 baud is slower than the chunk rate, and the
+          // player then never catches up.
+          if (hard1Drops++ == 0) {
+            ESP_LOGW(TAG,
+                     "RESYNCING HARD 1: age %lldus, latency %lldus, free %d, "
+                     "largest block %d, rssi: %d",
+                     age, diff2Server,
+                     heap_caps_get_free_size(MALLOC_CAP_32BIT),
+                     heap_caps_get_largest_free_block(MALLOC_CAP_32BIT),
+                     ap.rssi);
+          }
 
           dir = 0;
 
