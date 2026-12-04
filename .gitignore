@@ -148,3 +148,6 @@ local.properties
 .sts4-cache/
 
 # End of https://www.toptal.com/developers/gitignore/api/c,c++,eclipse
+
+# Host-side recovery tooling
+__pycache__/

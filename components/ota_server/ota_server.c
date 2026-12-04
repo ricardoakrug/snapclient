@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "audio_health.h"
 #include "esp_event.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -173,6 +174,7 @@ void ota_server_start_my(void) {
   // SuspendAllThreads();
   // KillAllThreads();
   // dsp_i2s_task_deinit();
+  audio_health_suspend();
   vTaskDelete(t_http_get_task);
   deinit_player();  // ensure this is called after http_task was killed
 

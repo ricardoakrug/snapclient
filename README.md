@@ -247,3 +247,32 @@ Then on every `git commit`, a few sanity/formatting checks will be performed.
 ## Known issues
 - The ADF introduced a bug in `components/audio_hal/driver/es8388/es8388.c` which results in loud noise between i2s channel initialization and i2s enabling. The issue was caused by three lines setting undocumented registers. This was fixed by a simple hack in this repo: we modified the file to comment out these lines.
 - There is a hacky `ensure_noiseless` function in `player.c`, that streams silence for a short period of time, once. It was originally added to fix the aforementioned noise issue. It remains in the codebase (although the es8388 driver is fixed now) because it prevents random clicks and pops during playback, especially when `PLAYER: pcm chunk queue not created` messages occur. The root cause of the clicks and the reason why this hack works are currently unknown.
+
+
+## Automatic audio recovery (household firmware)
+
+The household build reports `0.0.4-recovery3` and exposes a read-only JSON health
+endpoint at `http://<client>:8000/health`. It tracks received chunks separately
+from bytes successfully written to I2S, so an established TCP session is not
+mistaken for working playback. The EQ and board settings remain unchanged.
+
+The receiver uses one-second receive waits, reconnects after 15 seconds without
+server traffic, and rebuilds a socket after fatal receive errors (including reset
+and orderly close). Writes to I2S have a 250 ms limit; errors or zero-byte writes
+return control to the player's reset path instead of spinning indefinitely.
+
+An independent supervisor detects 15 seconds of incoming audio without output
+progress. It requests a player reset, then a connection reset and a Wi-Fi
+reconnect at 15-second intervals. If the failure persists for 60 seconds after
+detection, it reboots the board. Paused streams, mute, and OTA updates are exempt.
+The recovery supervisor permits at most three automatic reboots until five
+minutes of continuous output restore its retained budget. A task watchdog catches
+a starved supervisor and uses the same panic budget; fatal CPU faults retain
+normal ESP-IDF behavior. An external power-cycle remains the fallback for a
+complete hardware lockup.
+
+Run the host regression suite with `tests/run-recovery-tests.sh`, then build with
+ESP-IDF 5.1.5. Test live socket resets, short/long transport interruptions, server
+restart, and an idle stream on the actual board before declaring deployment
+verified. Unit tests inject blocked/zero/partial I2S writes through the production
+write wrapper without needing to disconnect physical audio hardware.

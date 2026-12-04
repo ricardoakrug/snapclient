@@ -8,6 +8,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "audio_health.h"
+#include "control_output.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -18,6 +20,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "hal/gpio_types.h"
+#include "recovery_policy.h"
 #if CONFIG_SNAPCLIENT_USE_INTERNAL_ETHERNET || \
     CONFIG_SNAPCLIENT_USE_SPI_ETHERNET
 #include "eth_interface.h"
@@ -80,7 +83,7 @@ static void error_callback(const FLAC__StreamDecoder *decoder,
 
 static FLAC__StreamDecoder *flacDecoder = NULL;
 
-const char *VERSION_STRING = "0.0.3";
+const char *VERSION_STRING = AUDIO_FIRMWARE_VERSION;
 
 #define HTTP_TASK_PRIORITY 9
 #define HTTP_TASK_CORE_ID tskNO_AFFINITY
@@ -156,6 +159,15 @@ static const esp_timer_create_args_t tSyncArgs = {
     .skip_unhandled_events = false};
 
 struct netconn *lwipNetconn;
+static SemaphoreHandle_t connection_mux;
+
+static err_t send_control_packet(const void *data, size_t size) {
+  if (xSemaphoreTake(connection_mux, pdMS_TO_TICKS(50)) != pdTRUE)
+    return ERR_TIMEOUT;
+  err_t error = control_output_write(lwipNetconn, data, size);
+  xSemaphoreGive(connection_mux);
+  return error;
+}
 
 static int id_counter = 0;
 
@@ -225,7 +237,7 @@ void time_sync_msg_cb(void *args) {
                                BASE_MESSAGE_SIZE);
   if (rc1) {
     ESP_LOGE(TAG, "Failed to serialize base message for time");
-
+    free(p_pkt);
     return;
   }
 
@@ -239,11 +251,11 @@ void time_sync_msg_cb(void *args) {
   //    return;
   //  }
 
-  rc1 = netconn_write(lwipNetconn, p_pkt, BASE_MESSAGE_SIZE + TIME_MESSAGE_SIZE,
-                      NETCONN_NOCOPY);
+  rc1 = send_control_packet(p_pkt, BASE_MESSAGE_SIZE + TIME_MESSAGE_SIZE);
   if (rc1 != ERR_OK) {
-    ESP_LOGW(TAG, "error writing timesync msg");
-
+    ESP_LOGW(TAG, "error writing timesync msg: %d", rc1);
+    audio_health_request_reconnect();
+    free(p_pkt);
     return;
   }
 
@@ -481,7 +493,7 @@ static void http_get_task(void *pvParameters) {
   bool received_header = false;
   mdns_result_t *r;
   codec_type_t codec = NONE;
-  snapcastSetting_t scSet;
+  snapcastSetting_t scSet = {0};
   pcm_chunk_message_t *pcmData = NULL;
   ip_addr_t remote_ip;
   uint16_t remotePort = 0;
@@ -493,6 +505,8 @@ static void http_get_task(void *pvParameters) {
   char *codecPayload = NULL;
   char *serverSettingsString = NULL;
 
+  connection_mux = xSemaphoreCreateMutex();
+  configASSERT(connection_mux != NULL);
   // create a timer to send time sync messages every x µs
   esp_timer_create(&tSyncArgs, &timeSyncMessageTimer);
 
@@ -502,8 +516,12 @@ static void http_get_task(void *pvParameters) {
 #endif
 
   while (1) {
+    audio_health_connected(false);
+    vTaskDelay(pdMS_TO_TICKS(1000));
     // do some house keeping
     {
+      free(hello_message_serialized);
+      hello_message_serialized = NULL;
       received_header = false;
 
       timeout = FAST_SYNC_LATENCY_BUF;
@@ -541,7 +559,7 @@ static void http_get_task(void *pvParameters) {
         codecPayload = NULL;
       }
 
-      if (codecPayload) {
+      if (serverSettingsString) {
         free(serverSettingsString);
         serverSettingsString = NULL;
       }
@@ -597,10 +615,13 @@ static void http_get_task(void *pvParameters) {
              ipaddr_ntoa(&remote_ip), remotePort);
 #endif
 
+    xSemaphoreTake(connection_mux, portMAX_DELAY);
     if (lwipNetconn != NULL) {
+      netconn_close(lwipNetconn);
       netconn_delete(lwipNetconn);
       lwipNetconn = NULL;
     }
+    xSemaphoreGive(connection_mux);
 
     lwipNetconn = netconn_new(NETCONN_TCP);
     if (lwipNetconn == NULL) {
@@ -608,6 +629,9 @@ static void http_get_task(void *pvParameters) {
 
       continue;
     }
+
+    netconn_set_recvtimeout(lwipNetconn, 1000);
+    netconn_set_sendtimeout(lwipNetconn, 2000);
 
     rc1 = netconn_bind(lwipNetconn, IPADDR_ANY, 0);
     if (rc1 != ERR_OK) {
@@ -629,6 +653,9 @@ static void http_get_task(void *pvParameters) {
     }
 
     ESP_LOGI(TAG, "netconn connected");
+    audio_health_connected(true);
+    audio_health_request_resync();
+    int64_t last_packet_us = esp_timer_get_time();
 
     if (reset_latency_buffer() < 0) {
       ESP_LOGE(TAG,
@@ -687,15 +714,13 @@ static void http_get_task(void *pvParameters) {
       return;
     }
 
-    rc1 = netconn_write(lwipNetconn, base_message_serialized, BASE_MESSAGE_SIZE,
-                        NETCONN_NOCOPY);
+    rc1 = send_control_packet(base_message_serialized, BASE_MESSAGE_SIZE);
     if (rc1 != ERR_OK) {
       ESP_LOGE(TAG, "netconn failed to send base message");
 
       continue;
     }
-    rc1 = netconn_write(lwipNetconn, hello_message_serialized,
-                        base_message_rx.size, NETCONN_NOCOPY);
+    rc1 = send_control_packet(hello_message_serialized, base_message_rx.size);
     if (rc1 != ERR_OK) {
       ESP_LOGE(TAG, "netconn failed to send hello message");
 
@@ -707,15 +732,13 @@ static void http_get_task(void *pvParameters) {
     free(hello_message_serialized);
     hello_message_serialized = NULL;
 
-    // init default setting
-    scSet.buf_ms = 500;
-    scSet.codec = NONE;
-    scSet.bits = 16;
-    scSet.ch = 2;
-    scSet.sr = 44100;
-    scSet.chkInFrames = 0;
-    scSet.volume = 0;
-    scSet.muted = true;
+    // Never reuse a previous connection's frame count or PCM pointer.
+    scSet = (snapcastSetting_t){.buf_ms = 500,
+                                .codec = NONE,
+                                .bits = 16,
+                                .ch = 2,
+                                .sr = 44100,
+                                .muted = true};
 
     uint64_t startTime, endTime;
     //    size_t currentPos = 0;
@@ -736,22 +759,26 @@ static void http_get_task(void *pvParameters) {
     firstNetBuf = NULL;
 
     while (1) {
+      audio_health_poll();
+      if (audio_health_take_reconnect())
+        break;
+      firstNetBuf = NULL;
       rc2 = netconn_recv(lwipNetconn, &firstNetBuf);
+      audio_health_poll();
       if (rc2 != ERR_OK) {
-        if (rc2 == ERR_CONN) {
-          netconn_close(lwipNetconn);
-
-          // restart and try to reconnect
-          break;
-        }
-
         if (firstNetBuf != NULL) {
           netbuf_delete(firstNetBuf);
-
           firstNetBuf = NULL;
+        }
+        if (recovery_receive_reconnect(rc2, ERR_TIMEOUT) ||
+            esp_timer_get_time() - last_packet_us >= 15000000) {
+          ESP_LOGW(TAG, "reconnecting after receive status %d", rc2);
+          break;
         }
         continue;
       }
+      last_packet_us = esp_timer_get_time();
+      audio_health_packet();
 
       // now parse the data
       netbuf_first(firstNetBuf);
@@ -1129,9 +1156,9 @@ static void http_get_task(void *pvParameters) {
                         decoderChunk.inData =
                             (uint8_t *)malloc(decoderChunk.bytes);
                         if (!decoderChunk.inData) {
-                          ESP_LOGW(TAG,
-                                   "malloc decoderChunk.inData failed, wait "
-                                   "1ms and try again");
+                          ESP_LOGW(TAG, "malloc decoderChunk.inData "
+                                        "failed, wait "
+                                        "1ms and try again");
 
                           vTaskDelay(pdMS_TO_TICKS(1));
                         }
@@ -2431,15 +2458,19 @@ static void http_get_task(void *pvParameters) {
       } while (netbuf_next(firstNetBuf) >= 0);
 
       netbuf_delete(firstNetBuf);
+      firstNetBuf = NULL;
 
       if (rc1 != ERR_OK) {
         ESP_LOGE(TAG, "Data error, closing netconn");
 
-        netconn_close(lwipNetconn);
-
         break;
       }
     }
+    esp_timer_stop(timeSyncMessageTimer);
+    audio_health_connected(false);
+    xSemaphoreTake(connection_mux, portMAX_DELAY);
+    netconn_close(lwipNetconn);
+    xSemaphoreGive(connection_mux);
   }
 }
 
@@ -2630,6 +2661,8 @@ void app_main(void) {
 #if CONFIG_USE_DSP_PROCESSOR
   dsp_processor_init();
 #endif
+
+  audio_health_start();
 
   xTaskCreatePinnedToCore(&ota_server_task, "ota", 14 * 256, NULL,
                           OTA_TASK_PRIORITY, &t_ota_task, OTA_TASK_CORE_ID);

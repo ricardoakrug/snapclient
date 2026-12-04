@@ -9,6 +9,7 @@
 */
 
 #include "ui_http_server.h"
+#include "audio_health.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -190,6 +191,17 @@ static esp_err_t Image2Html(httpd_req_t *req, char *filename, char *type) {
 /**
  * HTTP get handler
  */
+static esp_err_t health_get_handler(httpd_req_t *req) {
+  char json[1024];
+  size_t length = audio_health_json(json, sizeof(json));
+  if (!length)
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                               "health response too large");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, json, length);
+}
+
 static esp_err_t root_get_handler(httpd_req_t *req) {
   //	ESP_LOGI(TAG, "root_get_handler req->uri=[%s]", req->uri);
 
@@ -292,6 +304,10 @@ esp_err_t start_server(const char *base_path, int port) {
     ESP_LOGE(TAG, "Failed to start file server!");
     return ESP_FAIL;
   }
+
+  httpd_uri_t health = {
+      .uri = "/health", .method = HTTP_GET, .handler = health_get_handler};
+  httpd_register_uri_handler(server, &health);
 
   /* URI handler for get */
   httpd_uri_t _root_get_handler = {

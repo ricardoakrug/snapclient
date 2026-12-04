@@ -24,6 +24,8 @@
 #include <math.h>
 
 #include "MedianFilter.h"
+#include "audio_health.h"
+#include "audio_output.h"
 #include "driver/gptimer.h"
 #include "driver/i2s_std.h"
 #include "player.h"
@@ -80,6 +82,7 @@ static int64_t latencyToServer = 0;
 static int8_t currentDir = 0;  //!< current apll direction, see apll_adjust()
 
 static QueueHandle_t pcmChkQHdl = NULL;
+static SemaphoreHandle_t pcmQueueMux = NULL;
 
 static TaskHandle_t playerTaskHandle = NULL;
 
@@ -367,6 +370,10 @@ int deinit_player(void) {
   }
 
   ret = destroy_pcm_queue(&pcmChkQHdl);
+  if (pcmQueueMux) {
+    vSemaphoreDelete(pcmQueueMux);
+    pcmQueueMux = NULL;
+  }
 
   if (latencyBufSemaphoreHandle == NULL) {
     ESP_LOGW(TAG, "no latency buffer semaphore created?");
@@ -390,6 +397,8 @@ int init_player(i2s_std_gpio_config_t pin_config0_, i2s_port_t i2sNum_) {
 
   deinit_player();
 
+  pcmQueueMux = xSemaphoreCreateMutex();
+  configASSERT(pcmQueueMux != NULL);
   pin_config0 = pin_config0_;
   i2sNum = i2sNum_;
 
@@ -437,7 +446,7 @@ int init_player(i2s_std_gpio_config_t pin_config0_, i2s_port_t i2sNum_) {
   if (playerTaskHandle == NULL) {
     ESP_LOGI(TAG, "Start player_task");
 
-    xTaskCreatePinnedToCore(player_task, "player", 2048 + 512, NULL,
+    xTaskCreatePinnedToCore(player_task, "player", 4096, NULL,
                             SYNC_TASK_PRIORITY, &playerTaskHandle,
                             SYNC_TASK_CORE_ID);
   }
@@ -559,13 +568,6 @@ int32_t player_send_snapcast_setting(snapcastSetting_t *setting) {
  *
  */
 int32_t reset_latency_buffer(void) {
-  // init diff buff median filter
-  if (MEDIANFILTER_Init(&latencyMedianFilter) < 0) {
-    ESP_LOGE(TAG, "reset_diff_buffer: couldn't init median filter long. STOP");
-
-    return -2;
-  }
-
   if (latencyBufSemaphoreHandle == NULL) {
     ESP_LOGE(TAG, "reset_diff_buffer: latencyBufSemaphoreHandle == NULL");
 
@@ -573,6 +575,10 @@ int32_t reset_latency_buffer(void) {
   }
 
   if (xSemaphoreTake(latencyBufSemaphoreHandle, portMAX_DELAY) == pdTRUE) {
+    if (MEDIANFILTER_Init(&latencyMedianFilter) < 0) {
+      xSemaphoreGive(latencyBufSemaphoreHandle);
+      return -2;
+    }
     latencyBuffFull = false;
     latencyToServer = 0;
 
@@ -1123,6 +1129,8 @@ int32_t allocate_pcm_chunk_memory(pcm_chunk_message_t **pcmChunk,
  *
  */
 int32_t insert_pcm_chunk(pcm_chunk_message_t *pcmChunk) {
+  if (pcmChunk)
+    audio_health_input();
   if (pcmChunk == NULL) {
     ESP_LOGE(TAG, "Parameter Error");
 
@@ -1140,7 +1148,9 @@ int32_t insert_pcm_chunk(pcm_chunk_message_t *pcmChunk) {
     return -3;
   }
 
+  xSemaphoreTake(pcmQueueMux, portMAX_DELAY);
   if (pcmChkQHdl == NULL) {
+    xSemaphoreGive(pcmQueueMux);
     ESP_LOGW(TAG, "pcm chunk queue not created");
 
     free_pcm_chunk(pcmChunk);
@@ -1163,6 +1173,7 @@ int32_t insert_pcm_chunk(pcm_chunk_message_t *pcmChunk) {
 
     free_pcm_chunk(pcmChunk);
   }
+  xSemaphoreGive(pcmQueueMux);
 
   return 0;
 }
@@ -1173,9 +1184,11 @@ int32_t insert_pcm_chunk(pcm_chunk_message_t *pcmChunk) {
 int32_t pcm_chunk_queue_msg_waiting(void) {
   int ret = 0;
 
+  xSemaphoreTake(pcmQueueMux, portMAX_DELAY);
   if (pcmChkQHdl) {
     ret = uxQueueMessagesWaiting(pcmChkQHdl);
   }
+  xSemaphoreGive(pcmQueueMux);
 
   return ret;
 }
@@ -1224,6 +1237,34 @@ static void player_task(void *pvParameters) {
   audio_set_mute(true);
 
   while (1) {
+    bool rebuild_i2s = false;
+    if (audio_health_take_player_reset(&rebuild_i2s)) {
+      audio_set_mute(true);
+      my_gptimer_stop(gptimer);
+      my_i2s_channel_disable(tx_chan);
+      if (chnk) {
+        free_pcm_chunk(chnk);
+        chnk = NULL;
+      }
+      size = 0;
+      p_payload = NULL;
+      fragment = NULL;
+      alreadyWritten = 0;
+      initialSync = 0;
+      dir = 0;
+      insertedSamplesCounter = 0;
+      /* Drain in place: the producer may still be inserting into this
+       * queue. */
+      pcm_chunk_message_t *stale = NULL;
+      while (pcmChkQHdl && xQueueReceive(pcmChkQHdl, &stale, 0) == pdTRUE) {
+        free_pcm_chunk(stale);
+      }
+      reset_latency_buffer();
+      /* Recreate I2S from the player task, never from the supervisor. */
+      if (rebuild_i2s && scSet.sr > 0)
+        player_setup_i2s(&scSet);
+      ESP_LOGW(TAG, "player reset completed");
+    }
     // ESP_LOGW( TAG, "32b f %d b %d", heap_caps_get_free_size
     //(MALLOC_CAP_8BIT), heap_caps_get_largest_free_block (MALLOC_CAP_8BIT));
     // ESP_LOGW (TAG, "stack free: %d", uxTaskGetStackHighWaterMark(NULL));
@@ -1269,6 +1310,7 @@ static void player_task(void *pvParameters) {
 
         static uint32_t queueCreatedWithChkInFrames = UINT32_MAX;
 
+        xSemaphoreTake(pcmQueueMux, portMAX_DELAY);
         if ((scSet.buf_ms != __scSet.buf_ms) ||
             (queueCreatedWithChkInFrames > __scSet.chkInFrames)) {
           destroy_pcm_queue(&pcmChkQHdl);
@@ -1288,6 +1330,7 @@ static void player_task(void *pvParameters) {
 
           ESP_LOGI(TAG, "created new queue with %d", entries);
         }
+        xSemaphoreGive(pcmQueueMux);
 
         if ((scSet.sr != __scSet.sr) || (scSet.bits != __scSet.bits) ||
             (scSet.ch != __scSet.ch) || (scSet.buf_ms != __scSet.buf_ms)) {
@@ -1301,6 +1344,7 @@ static void player_task(void *pvParameters) {
           ESP_LOGD(TAG, "snapserver config changed, mute: %d", __scSet.muted);
         }
 
+        audio_health_muted(__scSet.muted || __scSet.volume == 0);
         scSet = __scSet;  // store for next round
 
         gotSnapserverConfig = true;
@@ -1503,13 +1547,13 @@ static void player_task(void *pvParameters) {
           // chunk at 115200 baud is slower than the chunk rate, and the
           // player then never catches up.
           if (hard1Drops++ == 0) {
-            ESP_LOGW(TAG,
-                     "RESYNCING HARD 1: age %lldus, latency %lldus, free %d, "
-                     "largest block %d, rssi: %d",
-                     age, diff2Server,
-                     heap_caps_get_free_size(MALLOC_CAP_32BIT),
-                     heap_caps_get_largest_free_block(MALLOC_CAP_32BIT),
-                     ap.rssi);
+            audio_health_resync();
+            ESP_LOGW(
+                TAG,
+                "RESYNCING HARD 1: age %lldus, latency %lldus, free %d, "
+                "largest block %d, rssi: %d",
+                age, diff2Server, heap_caps_get_free_size(MALLOC_CAP_32BIT),
+                heap_caps_get_largest_free_block(MALLOC_CAP_32BIT), ap.rssi);
           }
 
           dir = 0;
@@ -1564,8 +1608,9 @@ static void player_task(void *pvParameters) {
               if (size >= tmpSize) {
                 i2sWriteLen = i2sDmaBufMaxLen * framesToBytes - alreadyWritten;
 
-                i2s_channel_write(tx_chan, p_payload, i2sWriteLen, &written,
-                                  portMAX_DELAY);
+                if (audio_output_write(tx_chan, p_payload, i2sWriteLen,
+                                       &written) != ESP_OK)
+                  goto next_iteration;
 
                 alreadyWrittenTime_us =
                     1000000LL * (int64_t)(alreadyWritten / framesToBytes) /
@@ -1584,11 +1629,12 @@ static void player_task(void *pvParameters) {
 
                 if (i2sWriteLen + sampleSizeInBytes <= i2sDmaBufMaxLen) {
                   if (dir_insert_sample < 0) {
-                    if (i2s_channel_write(tx_chan, p_payload, sampleSizeInBytes,
-                                          &insertedSamplesWritten,
-                                          portMAX_DELAY) != ESP_OK) {
+                    if (audio_output_write(tx_chan, p_payload,
+                                           sampleSizeInBytes,
+                                           &insertedSamplesWritten) != ESP_OK) {
                       ESP_LOGE(TAG, "i2s_playback_task:  I2S write error %d",
                                1);
+                      goto next_iteration;
                     }
                   }
 
@@ -1596,8 +1642,9 @@ static void player_task(void *pvParameters) {
                 }
 #endif
 
-                i2s_channel_write(tx_chan, p_payload, i2sWriteLen, &written,
-                                  portMAX_DELAY);
+                if (audio_output_write(tx_chan, p_payload, i2sWriteLen,
+                                       &written) != ESP_OK)
+                  goto next_iteration;
 
 #if USE_SAMPLE_INSERTION
                 alreadyWritten = written + insertedSamplesWritten;
@@ -1646,10 +1693,11 @@ static void player_task(void *pvParameters) {
           memset(tmpBuf, 0, sizeof(tmpBuf));
 
           do {
-            if (i2s_channel_write(tx_chan, tmpBuf, write_size, &written,
-                                  portMAX_DELAY) != ESP_OK) {
+            if (audio_output_write(tx_chan, tmpBuf, write_size, &written) !=
+                ESP_OK) {
               ESP_LOGE(TAG, "i2s_playback_task: I2S write error %d/%d", written,
                        size);
+              goto next_iteration;
             }
 
             size -= written;
@@ -1684,6 +1732,7 @@ static void player_task(void *pvParameters) {
             wifi_ap_record_t ap;
             esp_wifi_sta_get_ap_info(&ap);
 
+            audio_health_resync();
             ESP_LOGW(TAG,
                      "RESYNCING HARD 2: age %lldus, latency %lldus, free "
                      "%d, largest block %d, %d, rssi: %d",
@@ -1794,5 +1843,6 @@ static void player_task(void *pvParameters) {
 
       my_i2s_channel_disable(tx_chan);
     }
+  next_iteration:;
   }
 }
