@@ -10,6 +10,7 @@
 
 #include "ui_http_server.h"
 #include "audio_health.h"
+#include "reboot_auth.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -23,6 +24,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
+#include "esp_system.h"
 #include "esp_vfs.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -202,6 +204,38 @@ static esp_err_t health_get_handler(httpd_req_t *req) {
   return httpd_resp_send(req, json, length);
 }
 
+static void reboot_task(void *arg) {
+  /* The delay lets the 202 response leave the socket before the restart. */
+  vTaskDelay(pdMS_TO_TICKS(500));
+  esp_restart();
+}
+
+/**
+ * HTTP post handler: an authorized request restarts the board.
+ */
+static esp_err_t reboot_post_handler(httpd_req_t *req) {
+  static bool pending;
+  /* Room for "Bearer " and the configured token, plus one byte: a longer header
+   * is truncated, so it fails the match. */
+  char header[sizeof("Bearer ") + sizeof(CONFIG_WEB_REBOOT_TOKEN)] = {0};
+  if (httpd_req_get_hdr_value_str(req, "Authorization", header,
+                                  sizeof(header)) != ESP_OK ||
+      !reboot_authorized(header, CONFIG_WEB_REBOOT_TOKEN)) {
+    httpd_resp_set_status(req, "401 Unauthorized");
+    return httpd_resp_sendstr(req, "unauthorized");
+  }
+  httpd_resp_set_status(req, "202 Accepted");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  esp_err_t sent = httpd_resp_sendstr(req, "rebooting");
+  if (!pending) {
+    pending = true;
+    ESP_LOGW(TAG, "Reboot requested over HTTP");
+    if (xTaskCreate(reboot_task, "http_reboot", 2048, NULL, 5, NULL) != pdPASS)
+      esp_restart();
+  }
+  return sent;
+}
+
 static esp_err_t root_get_handler(httpd_req_t *req) {
   //	ESP_LOGI(TAG, "root_get_handler req->uri=[%s]", req->uri);
 
@@ -308,6 +342,13 @@ esp_err_t start_server(const char *base_path, int port) {
   httpd_uri_t health = {
       .uri = "/health", .method = HTTP_GET, .handler = health_get_handler};
   httpd_register_uri_handler(server, &health);
+
+  /* An empty token keeps the reboot route off. */
+  if (strlen(CONFIG_WEB_REBOOT_TOKEN)) {
+    httpd_uri_t reboot = {
+        .uri = "/reboot", .method = HTTP_POST, .handler = reboot_post_handler};
+    httpd_register_uri_handler(server, &reboot);
+  }
 
   /* URI handler for get */
   httpd_uri_t _root_get_handler = {

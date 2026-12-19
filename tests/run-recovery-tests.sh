@@ -15,3 +15,7 @@ cc -std=c11 -Wall -Wextra -Werror -I tests/stubs -I components/audio_health/incl
   tests/control_output_test.c components/audio_health/control_output.c \
   -o "$TEST_DIR/control"
 "$TEST_DIR/control"
+cc -std=c11 -Wall -Wextra -Werror -I components/ui_http_server \
+  tests/reboot_auth_test.c components/ui_http_server/reboot_auth.c \
+  -o "$TEST_DIR/reboot"
+"$TEST_DIR/reboot"
