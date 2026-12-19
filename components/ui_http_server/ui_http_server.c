@@ -215,7 +215,9 @@ static void reboot_task(void *arg) {
  */
 static esp_err_t reboot_post_handler(httpd_req_t *req) {
   static bool pending;
-  char header[128] = {0};
+  /* Room for "Bearer " and the configured token, plus one byte: a longer header
+   * is truncated, so it fails the match. */
+  char header[sizeof("Bearer ") + sizeof(CONFIG_WEB_REBOOT_TOKEN)] = {0};
   if (httpd_req_get_hdr_value_str(req, "Authorization", header,
                                   sizeof(header)) != ESP_OK ||
       !reboot_authorized(header, CONFIG_WEB_REBOOT_TOKEN)) {
