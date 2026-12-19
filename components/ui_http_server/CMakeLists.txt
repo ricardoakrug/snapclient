@@ -1,4 +1,4 @@
-idf_component_register(SRCS "ui_http_server.c"
+idf_component_register(SRCS "ui_http_server.c" "reboot_auth.c"
                        INCLUDE_DIRS "include"
                        REQUIRES audio_health spiffs esp_http_server mbedtls dsp_processor vfs esp_wifi)
 

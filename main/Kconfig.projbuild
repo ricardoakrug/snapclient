@@ -31,6 +31,14 @@ menu "Snapclient Configuration"
 			default 8000
 			help
 				HTTP server port to use.
+
+		config WEB_REBOOT_TOKEN
+			string "Bearer token for POST /reboot"
+			default ""
+			help
+				A request to POST /reboot must send "Authorization: Bearer <token>".
+				Keep the value in the ignored sdkconfig, never in a committed file.
+				An empty value disables the route.
 	endmenu
 
 	config USE_SAMPLE_INSERTION

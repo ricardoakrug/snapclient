@@ -2,7 +2,7 @@
 #define AUDIO_HEALTH_H
 #include <stdbool.h>
 #include <stddef.h>
-#define AUDIO_FIRMWARE_VERSION "0.0.4-recovery3"
+#define AUDIO_FIRMWARE_VERSION "0.0.5-reboot1"
 void audio_health_start(void);
 void audio_health_suspend(void);
 void audio_health_connected(bool connected);

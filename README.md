@@ -251,10 +251,16 @@ Then on every `git commit`, a few sanity/formatting checks will be performed.
 
 ## Automatic audio recovery (household firmware)
 
-The household build reports `0.0.4-recovery3` and exposes a read-only JSON health
+The household build reports `0.0.5-reboot1` and exposes a read-only JSON health
 endpoint at `http://<client>:8000/health`. It tracks received chunks separately
 from bytes successfully written to I2S, so an established TCP session is not
 mistaken for working playback. The EQ and board settings remain unchanged.
+
+`POST /reboot` restarts the board when the request sends
+`Authorization: Bearer <token>`. The token is `CONFIG_WEB_REBOOT_TOKEN` in the
+ignored `sdkconfig`, never in a committed file. An empty token keeps the route
+off. The board answers `202` and restarts 500 ms later; a wrong or missing token
+gets `401`. A restart from this route does not use the supervisor's reboot budget.
 
 The receiver uses one-second receive waits, reconnects after 15 seconds without
 server traffic, and rebuilds a socket after fatal receive errors (including reset
